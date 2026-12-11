@@ -1,0 +1,10 @@
+/.idea
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.pytest_cache/
+*.db
+*.log
+/output
