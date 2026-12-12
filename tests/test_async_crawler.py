@@ -35,7 +35,15 @@ class AsyncCrawlerTest(unittest.IsolatedAsyncioTestCase):
 
     async def _handle_page(self, request: web.Request) -> web.Response:
         name = request.match_info["name"]
-        return web.Response(text=f"<html><body><h1>{name}</h1></body></html>", content_type="text/html")
+        return web.Response(
+            text=(
+                f"<html><head><title>{name}</title>"
+                f"<meta name='description' content='Page {name}'></head>"
+                f"<body><h1>{name}</h1><a href='/page/next'>Next</a>"
+                f"<img src='/img/{name}.png' alt='{name}'></body></html>"
+            ),
+            content_type="text/html",
+        )
 
     async def _handle_delay(self, request: web.Request) -> web.Response:
         seconds = float(request.match_info["seconds"])
@@ -67,7 +75,7 @@ class AsyncCrawlerTest(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("crawler.async_crawler", level=logging.INFO) as logs:
                 content = await crawler.fetch_url(url)
 
-        self.assertEqual(content, "<html><body><h1>home</h1></body></html>")
+        self.assertIn("<h1>home</h1>", content)
         output = "\n".join(logs.output)
         self.assertIn("Fetching URL:", output)
         self.assertIn("Fetched URL:", output)
@@ -146,6 +154,24 @@ class AsyncCrawlerTest(unittest.IsolatedAsyncioTestCase):
         second = await crawler.fetch_url(f"{self.base_url}/page/b")
         self.assertIsNotNone(second)
         await crawler.close()
+
+    async def test_fetch_and_parse_valid_and_error_urls(self):
+        valid_url = f"{self.base_url}/page/home"
+        missing_url = f"{self.base_url}/status/404"
+
+        async with AsyncCrawler(max_concurrent=2) as crawler:
+            parsed = await crawler.fetch_and_parse(valid_url)
+            with self.assertLogs("crawler.async_crawler", level=logging.ERROR):
+                failed = await crawler.fetch_and_parse(missing_url)
+
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["url"], valid_url)
+        self.assertEqual(parsed["title"], "home")
+        self.assertEqual(parsed["metadata"]["description"], "Page home")
+        self.assertEqual(parsed["links"], [f"{self.base_url}/page/next"])
+        self.assertEqual(parsed["images"], [{"src": f"{self.base_url}/img/home.png", "alt": "home"}])
+        self.assertEqual(parsed["headings"]["h1"], ["home"])
+        self.assertIsNone(failed)
 
 
 if __name__ == "__main__":

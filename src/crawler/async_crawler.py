@@ -4,6 +4,8 @@ import math
 
 import aiohttp
 
+from crawler.html_parser import HTMLParser
+
 logger = logging.getLogger(__name__)
 
 
@@ -14,6 +16,7 @@ class AsyncCrawler:
         connect_timeout: float = 10.0,
         read_timeout: float = 30.0,
         log: logging.Logger | None = None,
+        parser: HTMLParser | None = None,
     ):
         if not isinstance(max_concurrent, int) or isinstance(max_concurrent, bool) or max_concurrent < 1:
             raise ValueError("max_concurrent must be an integer >= 1")
@@ -32,6 +35,7 @@ class AsyncCrawler:
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._session = None
         self._logger = log or logger
+        self.parser = parser if parser is not None else HTMLParser(log=self._logger)
 
     def _log_start(self, url: str) -> None:
         self._logger.info("Fetching URL: %s", url)
@@ -85,6 +89,12 @@ class AsyncCrawler:
             return {}
         contents = await asyncio.gather(*(self.fetch_url(url) for url in unique_urls))
         return {url: content for url, content in zip(unique_urls, contents) if content is not None}
+
+    async def fetch_and_parse(self, url: str, same_domain_only: bool = False) -> dict | None:
+        html = await self.fetch_url(url)
+        if html is None:
+            return None
+        return await self.parser.parse_html(html, url, same_domain_only=same_domain_only)
 
     async def close(self):
         if self._session is not None and not self._session.closed:
