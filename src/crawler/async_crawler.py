@@ -80,7 +80,11 @@ class AsyncCrawler:
                 return None
 
     async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
-        pass
+        unique_urls = list(dict.fromkeys(urls))
+        if not unique_urls:
+            return {}
+        contents = await asyncio.gather(*(self.fetch_url(url) for url in unique_urls))
+        return {url: content for url, content in zip(unique_urls, contents) if content is not None}
 
     async def close(self):
         if self._session is not None and not self._session.closed:
