@@ -59,8 +59,25 @@ class AsyncCrawler:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         await self.close()
 
-    async def fetch_url(self, url: str) -> str:
-        pass
+    async def fetch_url(self, url: str) -> str | None:
+        session = await self._get_session()
+        async with self._semaphore:
+            self._log_start(url)
+            try:
+                async with session.get(url) as response:
+                    response.raise_for_status()
+                    text = await response.text()
+                    self._log_success(url, response.status, len(text))
+                    return text
+            except aiohttp.ClientResponseError as error:
+                self._log_error(url, error)
+                return None
+            except asyncio.TimeoutError as error:
+                self._log_error(url, error)
+                return None
+            except aiohttp.ClientError as error:
+                self._log_error(url, error)
+                return None
 
     async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
         pass
