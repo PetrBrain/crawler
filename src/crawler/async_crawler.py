@@ -1,6 +1,8 @@
 import asyncio
 import math
 
+import aiohttp
+
 
 class AsyncCrawler:
     def __init__(
@@ -26,6 +28,23 @@ class AsyncCrawler:
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._session = None
 
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(limit=self.max_concurrent)
+            timeout = aiohttp.ClientTimeout(
+                sock_connect=self.connect_timeout,
+                sock_read=self.read_timeout,
+            )
+            self._session = aiohttp.ClientSession(connector=connector, timeout=timeout)
+        return self._session
+
+    async def __aenter__(self):
+        await self._get_session()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
+
     async def fetch_url(self, url: str) -> str:
         pass
 
@@ -33,5 +52,7 @@ class AsyncCrawler:
         pass
 
     async def close(self):
-        pass
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
 
