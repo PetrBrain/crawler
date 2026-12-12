@@ -1,7 +1,10 @@
 import asyncio
+import logging
 import math
 
 import aiohttp
+
+logger = logging.getLogger(__name__)
 
 
 class AsyncCrawler:
@@ -10,6 +13,7 @@ class AsyncCrawler:
         max_concurrent: int = 10,
         connect_timeout: float = 10.0,
         read_timeout: float = 30.0,
+        log: logging.Logger | None = None,
     ):
         if not isinstance(max_concurrent, int) or isinstance(max_concurrent, bool) or max_concurrent < 1:
             raise ValueError("max_concurrent must be an integer >= 1")
@@ -27,6 +31,16 @@ class AsyncCrawler:
         self.read_timeout = float(read_timeout)
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._session = None
+        self._logger = log or logger
+
+    def _log_start(self, url: str) -> None:
+        self._logger.info("Fetching URL: %s", url)
+
+    def _log_success(self, url: str, status: int, content_length: int) -> None:
+        self._logger.info("Fetched URL: %s (status=%d, chars=%d)", url, status, content_length)
+
+    def _log_error(self, url: str, error: Exception) -> None:
+        self._logger.error("Failed to fetch URL: %s (%s: %s)", url, type(error).__name__, error)
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
