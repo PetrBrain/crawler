@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import Path
 
 from crawler.async_crawler import AsyncCrawler
 
@@ -17,6 +18,10 @@ DEMO_URLS = [
 PARSE_DEMO_URLS = [
     "https://example.com",
     "https://httpbin.org/html",
+    "https://httpbin.org/links/5/0",
+]
+
+CRAWL_START_URLS = [
     "https://httpbin.org/links/5/0",
 ]
 
@@ -58,6 +63,48 @@ async def run_parse_demo(urls: list[str], max_concurrent: int = 5) -> list[dict]
     return summaries
 
 
+async def run_crawl_demo(
+    start_urls: list[str],
+    max_concurrent: int = 5,
+    max_per_domain: int = 3,
+    max_depth: int = 2,
+    max_pages: int = 20,
+    output_path: Path | None = None,
+) -> dict:
+    def on_progress(stats: dict) -> None:
+        print(
+            f"  [progress] processed={stats['processed']} | queued={stats['queued']} | "
+            f"failed={stats['failed']} | speed={stats['pages_per_second']:.2f} pages/s"
+        )
+
+    async with AsyncCrawler(
+        max_concurrent=max_concurrent,
+        max_per_domain=max_per_domain,
+        max_depth=max_depth,
+        connect_timeout=5.0,
+        read_timeout=10.0,
+    ) as crawler:
+        results = await crawler.crawl(
+            start_urls=start_urls,
+            max_pages=max_pages,
+            same_domain_only=True,
+            progress_callback=on_progress,
+        )
+        payload = {
+            "start_urls": start_urls,
+            "queue_stats": crawler.queue.get_stats(),
+            "semaphore_stats": crawler.semaphore_manager.get_stats(),
+            "visited_count": len(crawler.visited_urls),
+            "failed_urls": crawler.failed_urls,
+            "pages": results,
+        }
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -83,6 +130,21 @@ async def main() -> None:
     print("\nParsed pages summary:")
     summaries = await run_parse_demo(PARSE_DEMO_URLS)
     print(json.dumps(summaries, ensure_ascii=False, indent=2))
+
+    output_file = Path(__file__).resolve().parents[1] / "output" / "crawl_results.json"
+    print("\nCrawl demo (depth & queue):")
+    crawl_report = await run_crawl_demo(
+        CRAWL_START_URLS,
+        max_concurrent=5,
+        max_per_domain=3,
+        max_depth=2,
+        max_pages=10,
+        output_path=output_file,
+    )
+    print(
+        f"Crawl finished: processed={crawl_report['queue_stats']['processed']}, "
+        f"failed={crawl_report['queue_stats']['failed']}, saved to {output_file}"
+    )
 
 
 if __name__ == "__main__":

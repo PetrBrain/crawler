@@ -174,5 +174,165 @@ class AsyncCrawlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(failed)
 
 
+class AsyncCrawlerCrawlTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hit_counts: dict[str, int] = {}
+        self.pages: dict[str, str] = {}
+
+        app1 = web.Application()
+        app1.router.add_get("/{tail:.*}", self._handle_site1)
+        self.runner1 = web.AppRunner(app1)
+        await self.runner1.setup()
+        self.site1 = web.TCPSite(self.runner1, "127.0.0.1", 0)
+        await self.site1.start()
+        port1 = self.site1._server.sockets[0].getsockname()[1]
+        self.base1 = f"http://127.0.0.1:{port1}"
+
+        app2 = web.Application()
+        app2.router.add_get("/{tail:.*}", self._handle_site2)
+        self.runner2 = web.AppRunner(app2)
+        await self.runner2.setup()
+        self.site2 = web.TCPSite(self.runner2, "127.0.0.1", 0)
+        await self.site2.start()
+        port2 = self.site2._server.sockets[0].getsockname()[1]
+        self.base2 = f"http://127.0.0.1:{port2}"
+
+        self.pages = {
+            "/": (
+                "<html><head><title>Root</title></head><body>"
+                "<a href='/blog/1'>Blog 1</a>"
+                "<a href='/blog/1#section'>Blog 1 Dup</a>"
+                "<a href='/admin/secret'>Admin</a>"
+                f"<a href='{self.base2}/ext'>External</a>"
+                "<a href='/broken'>Broken</a>"
+                "</body></html>"
+            ),
+            "/blog/1": (
+                "<html><head><title>Blog 1</title></head><body>"
+                "<a href='/'>Back Root</a>"
+                "<a href='/blog/2'>Blog 2</a>"
+                "</body></html>"
+            ),
+            "/blog/2": (
+                "<html><head><title>Blog 2</title></head><body>"
+                "<a href='/blog/3'>Blog 3</a>"
+                "</body></html>"
+            ),
+            "/blog/3": (
+                "<html><head><title>Blog 3</title></head><body>"
+                "<p>Deep leaf</p>"
+                "</body></html>"
+            ),
+            "/admin/secret": (
+                "<html><head><title>Admin</title></head><body>Admin</body></html>"
+            ),
+        }
+
+    async def asyncTearDown(self):
+        await self.runner1.cleanup()
+        await self.runner2.cleanup()
+
+    async def _handle_site1(self, request: web.Request) -> web.Response:
+        path = request.path
+        self.hit_counts[f"site1:{path}"] = self.hit_counts.get(f"site1:{path}", 0) + 1
+        if path == "/broken":
+            return web.Response(status=404, text="Not Found")
+        html = self.pages.get(path)
+        if html is None:
+            return web.Response(status=404, text="Missing")
+        return web.Response(text=html, content_type="text/html")
+
+    async def _handle_site2(self, request: web.Request) -> web.Response:
+        path = request.path
+        self.hit_counts[f"site2:{path}"] = self.hit_counts.get(f"site2:{path}", 0) + 1
+        return web.Response(
+            text="<html><head><title>External</title></head><body>External site</body></html>",
+            content_type="text/html",
+        )
+
+    async def test_crawl_respects_max_depth_and_no_duplicates(self):
+        async with AsyncCrawler(max_concurrent=4, max_depth=1) as crawler:
+            results = await crawler.crawl(
+                start_urls=[f"{self.base1}/"],
+                max_pages=20,
+                same_domain_only=True,
+                exclude_patterns=[r"/admin/"],
+            )
+
+        self.assertIn(f"{self.base1}/", results)
+        self.assertIn(f"{self.base1}/blog/1", results)
+        self.assertNotIn(f"{self.base1}/blog/2", results)
+        self.assertNotIn(f"{self.base1}/blog/3", results)
+        self.assertNotIn(f"{self.base1}/admin/secret", results)
+        self.assertNotIn(f"{self.base2}/ext", results)
+
+        self.assertIn(f"{self.base1}/broken", crawler.failed_urls)
+        self.assertEqual(crawler.visited_urls, set(results) | set(crawler.failed_urls))
+        for key, count in self.hit_counts.items():
+            self.assertEqual(count, 1, f"URL {key} was fetched {count} times")
+
+    async def test_crawl_depth_two_reaches_blog2_not_blog3(self):
+        async with AsyncCrawler(max_concurrent=4, max_depth=2) as crawler:
+            results = await crawler.crawl(
+                start_urls=[f"{self.base1}/"],
+                max_pages=20,
+                same_domain_only=True,
+                exclude_patterns=[r"/admin/", r"/broken"],
+            )
+
+        self.assertEqual(
+            set(results),
+            {f"{self.base1}/", f"{self.base1}/blog/1", f"{self.base1}/blog/2"},
+        )
+        self.assertEqual(results[f"{self.base1}/"]["depth"], 0)
+        self.assertEqual(results[f"{self.base1}/blog/1"]["depth"], 1)
+        self.assertEqual(results[f"{self.base1}/blog/2"]["depth"], 2)
+
+    async def test_crawl_filters_include_exclude_and_external_domain(self):
+        async with AsyncCrawler(max_concurrent=4, max_depth=3) as crawler:
+            results = await crawler.crawl(
+                start_urls=[f"{self.base1}/"],
+                max_pages=20,
+                same_domain_only=False,
+                include_patterns=[r"(/$|/blog/|/ext$)"],
+                exclude_patterns=[r"/blog/3"],
+            )
+
+        self.assertIn(f"{self.base1}/", results)
+        self.assertIn(f"{self.base1}/blog/1", results)
+        self.assertIn(f"{self.base1}/blog/2", results)
+        self.assertIn(f"{self.base2}/ext", results)
+        self.assertNotIn(f"{self.base1}/blog/3", results)
+        self.assertNotIn(f"{self.base1}/admin/secret", results)
+        self.assertNotIn(f"{self.base1}/broken", crawler.failed_urls)
+
+    async def test_crawl_max_pages_and_progress_callback(self):
+        progress_events: list[dict] = []
+        async with AsyncCrawler(max_concurrent=4, max_per_domain=2, max_depth=3) as crawler:
+            results = await crawler.crawl(
+                start_urls=[f"{self.base1}/"],
+                max_pages=2,
+                same_domain_only=True,
+                exclude_patterns=[r"/broken"],
+                progress_callback=progress_events.append,
+            )
+
+        self.assertEqual(len(crawler.visited_urls), 2)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(progress_events), 2)
+        self.assertEqual(progress_events[-1]["processed"], 2)
+        self.assertGreaterEqual(progress_events[-1]["pages_per_second"], 0.0)
+        self.assertLessEqual(crawler.semaphore_manager.get_stats()["peak_active_tasks"], 2)
+
+    async def test_crawl_invalid_parameters(self):
+        async with AsyncCrawler(max_concurrent=2) as crawler:
+            with self.assertRaises(ValueError):
+                await crawler.crawl([f"{self.base1}/"], max_pages=0)
+            with self.assertRaises(ValueError):
+                await crawler.crawl([f"{self.base1}/"], max_depth=-1)
+            with self.assertRaises(ValueError):
+                await crawler.crawl([f"{self.base1}/"], include_patterns=["[invalid"])
+
+
 if __name__ == "__main__":
     unittest.main()
