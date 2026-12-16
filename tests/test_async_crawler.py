@@ -11,6 +11,8 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from crawler.async_crawler import AsyncCrawler
+from crawler.errors import NetworkError, PermanentError, TransientError
+from crawler.retry_strategy import CircuitBreaker, RetryStrategy
 
 
 class AsyncCrawlerTest(unittest.IsolatedAsyncioTestCase):
@@ -467,6 +469,178 @@ class AsyncCrawlerPolitenessTest(unittest.IsolatedAsyncioTestCase):
 
         elapsed = time.monotonic() - start
         self.assertGreaterEqual(elapsed, 0.09)
+
+
+class AsyncCrawlerRetryTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hits: dict[str, int] = {}
+
+        app = web.Application()
+        app.router.add_get("/flaky-503", self._handle_flaky_503)
+        app.router.add_get("/flaky-429", self._handle_flaky_429)
+        app.router.add_get("/flaky-timeout", self._handle_flaky_timeout)
+        app.router.add_get("/always-500", self._handle_always_500)
+        app.router.add_get("/always-503", self._handle_always_503)
+        app.router.add_get("/status/{code}", self._handle_status)
+
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await self.site.start()
+        port = self.site._server.sockets[0].getsockname()[1]
+        self.base_url = f"http://127.0.0.1:{port}"
+
+    async def asyncTearDown(self):
+        await self.runner.cleanup()
+
+    def _hit(self, path: str) -> int:
+        count = self.hits.get(path, 0) + 1
+        self.hits[path] = count
+        return count
+
+    async def _handle_flaky_503(self, request: web.Request) -> web.Response:
+        count = self._hit("/flaky-503")
+        if count <= 2:
+            return web.Response(status=503, text="Temporarily unavailable")
+        return web.Response(text="<html><title>Recovered 503</title><body>ok</body></html>", content_type="text/html")
+
+    async def _handle_flaky_429(self, request: web.Request) -> web.Response:
+        count = self._hit("/flaky-429")
+        if count == 1:
+            return web.Response(status=429, text="Too Many Requests", headers={"Retry-After": "0.04"})
+        return web.Response(text="<html><title>Recovered 429</title><body>ok</body></html>", content_type="text/html")
+
+    async def _handle_flaky_timeout(self, request: web.Request) -> web.Response:
+        count = self._hit("/flaky-timeout")
+        if count == 1:
+            await asyncio.sleep(0.09)
+        return web.Response(text="<html><title>Recovered Timeout</title><body>ok</body></html>", content_type="text/html")
+
+    async def _handle_always_500(self, request: web.Request) -> web.Response:
+        self._hit("/always-500")
+        return web.Response(status=500, text="Server Error")
+
+    async def _handle_always_503(self, request: web.Request) -> web.Response:
+        self._hit("/always-503")
+        return web.Response(status=503, text="Unavailable")
+
+    async def _handle_status(self, request: web.Request) -> web.Response:
+        code = int(request.match_info["code"])
+        self._hit(f"/status/{code}")
+        return web.Response(status=code, text=f"status {code}")
+
+    async def test_retry_on_503_429_and_timeout_with_scaling(self):
+        strategy = RetryStrategy(
+            max_retries=3,
+            backoff_factor=2.0,
+            retry_on=[TransientError, NetworkError],
+            base_delay=0.01,
+            max_delay=0.1,
+            timeout_multiplier=3.0,
+        )
+        async with AsyncCrawler(
+            max_concurrent=2,
+            connect_timeout=1.0,
+            read_timeout=0.04,
+            total_timeout=1.0,
+            retry_strategy=strategy,
+        ) as crawler:
+            r503 = await crawler.fetch_url(f"{self.base_url}/flaky-503")
+            r429 = await crawler.fetch_url(f"{self.base_url}/flaky-429")
+            rtimeout = await crawler.fetch_url(f"{self.base_url}/flaky-timeout")
+            stats = crawler.get_error_stats()
+
+        self.assertIn("Recovered 503", r503)
+        self.assertIn("Recovered 429", r429)
+        self.assertIn("Recovered Timeout", rtimeout)
+        self.assertEqual(self.hits["/flaky-503"], 3)
+        self.assertEqual(self.hits["/flaky-429"], 2)
+        self.assertEqual(self.hits["/flaky-timeout"], 2)
+        self.assertEqual(stats["successful_retries"], 3)
+        self.assertEqual(stats["total_retries"], 4)
+        self.assertGreater(stats["avg_retry_delay"], 0.0)
+
+    async def test_no_retry_on_404_403_and_limited_retry_on_500(self):
+        strategy = RetryStrategy(
+            max_retries=4,
+            backoff_factor=2.0,
+            base_delay=0.01,
+            status_max_retries={500: 1},
+        )
+        async with AsyncCrawler(max_concurrent=2, retry_strategy=strategy) as crawler:
+            r404 = await crawler.fetch_url(f"{self.base_url}/status/404")
+            r403 = await crawler.fetch_url(f"{self.base_url}/status/403")
+            r500 = await crawler.fetch_url(f"{self.base_url}/always-500")
+            stats = crawler.get_error_stats()
+
+        self.assertIsNone(r404)
+        self.assertIsNone(r403)
+        self.assertIsNone(r500)
+        self.assertEqual(self.hits["/status/404"], 1)
+        self.assertEqual(self.hits["/status/403"], 1)
+        self.assertEqual(self.hits["/always-500"], 2)
+        self.assertEqual(
+            stats["permanent_error_urls"],
+            sorted([f"{self.base_url}/status/403", f"{self.base_url}/status/404"]),
+        )
+        self.assertEqual(stats["errors_by_type"]["PermanentError"], 2)
+        self.assertEqual(stats["errors_by_type"]["TransientError"], 2)
+
+    async def test_circuit_breaker_blocks_domain_after_threshold(self):
+        strategy = RetryStrategy(max_retries=0, base_delay=0.01)
+        breaker = CircuitBreaker(failure_threshold=2, recovery_timeout=5.0)
+        async with AsyncCrawler(
+            max_concurrent=1,
+            retry_strategy=strategy,
+            circuit_breaker=breaker,
+        ) as crawler:
+            await crawler.fetch_url(f"{self.base_url}/always-503")
+            await crawler.fetch_url(f"{self.base_url}/always-503")
+            blocked = await crawler.fetch_url(f"{self.base_url}/always-503")
+            stats = crawler.get_error_stats()
+
+        self.assertIsNone(blocked)
+        self.assertEqual(self.hits["/always-503"], 2)
+        self.assertEqual(stats["errors_by_type"]["CircuitBreakerOpenError"], 1)
+        self.assertEqual(breaker.get_state(self.base_url), "open")
+
+    async def test_external_execute_with_retry_on_fetch_url(self):
+        strategy = RetryStrategy(
+            max_retries=3,
+            backoff_factor=2.0,
+            retry_on=[TransientError, NetworkError],
+            base_delay=0.01,
+            max_delay=0.1,
+            timeout_multiplier=3.0,
+        )
+        async with AsyncCrawler(
+            max_concurrent=2,
+            connect_timeout=1.0,
+            read_timeout=0.04,
+            total_timeout=1.0,
+        ) as crawler:
+            result_503 = await strategy.execute_with_retry(
+                crawler.fetch_url,
+                f"{self.base_url}/flaky-503",
+            )
+            result_timeout = await strategy.execute_with_retry(
+                crawler.fetch_url,
+                f"{self.base_url}/flaky-timeout",
+            )
+            with self.assertRaises(PermanentError):
+                await strategy.execute_with_retry(
+                    crawler.fetch_url,
+                    f"{self.base_url}/status/404",
+                )
+
+        self.assertIn("Recovered 503", result_503)
+        self.assertIn("Recovered Timeout", result_timeout)
+        self.assertEqual(self.hits["/flaky-503"], 3)
+        self.assertEqual(self.hits["/flaky-timeout"], 2)
+        self.assertEqual(self.hits["/status/404"], 1)
+        stats = strategy.get_stats()
+        self.assertEqual(stats["successful_retries"], 2)
+        self.assertEqual(stats["permanent_error_urls"], [f"{self.base_url}/status/404"])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ import time
 from pathlib import Path
 
 from crawler.async_crawler import AsyncCrawler
+from crawler.errors import NetworkError, TransientError
+from crawler.retry_strategy import CircuitBreaker, RetryStrategy
 
 DEMO_URLS = [
     "https://example.com",
@@ -29,6 +31,14 @@ POLITE_DEMO_URLS = [
     "https://httpbin.org/html",
     "https://httpbin.org/deny",
     "https://httpbin.org/links/3/0",
+]
+
+RETRY_DEMO_URLS = [
+    "https://httpbin.org/status/200",
+    "https://httpbin.org/status/503",
+    "https://httpbin.org/status/429",
+    "https://httpbin.org/status/404",
+    "https://httpbin.org/status/500",
 ]
 
 
@@ -152,6 +162,42 @@ async def run_polite_crawl_demo(
         }
 
 
+async def run_retry_demo(
+    urls: list[str],
+    max_retries: int = 2,
+    backoff_factor: float = 2.0,
+    base_delay: float = 0.5,
+    output_path: Path | None = None,
+) -> dict:
+    retry_strategy = RetryStrategy(
+        max_retries=max_retries,
+        backoff_factor=backoff_factor,
+        retry_on=[TransientError, NetworkError],
+        base_delay=base_delay,
+        max_delay=10.0,
+    )
+    breaker = CircuitBreaker(failure_threshold=10, recovery_timeout=5.0)
+    async with AsyncCrawler(
+        max_concurrent=3,
+        connect_timeout=5.0,
+        read_timeout=5.0,
+        total_timeout=10.0,
+        retry_strategy=retry_strategy,
+        circuit_breaker=breaker,
+    ) as crawler:
+        results = await crawler.crawl(start_urls=urls, max_pages=len(urls), max_depth=0)
+        report = {
+            "successful_urls": sorted(results),
+            "failed_urls": crawler.failed_urls,
+            "error_stats": crawler.get_error_stats(),
+        }
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -178,7 +224,8 @@ async def main() -> None:
     summaries = await run_parse_demo(PARSE_DEMO_URLS)
     print(json.dumps(summaries, ensure_ascii=False, indent=2))
 
-    output_file = Path(__file__).resolve().parents[1] / "output" / "crawl_results.json"
+    output_dir = Path(__file__).resolve().parents[1] / "output"
+    output_file = output_dir / "crawl_results.json"
     print("\nCrawl demo (depth & queue):")
     crawl_report = await run_crawl_demo(
         CRAWL_START_URLS,
@@ -196,6 +243,11 @@ async def main() -> None:
     print("\nPolite crawl demo (robots.txt + rate limiting):")
     polite_report = await run_polite_crawl_demo(POLITE_DEMO_URLS)
     print(json.dumps(polite_report, ensure_ascii=False, indent=2))
+
+    error_report_file = output_dir / "error_report.json"
+    print("\nRetry & error handling demo:")
+    retry_report = await run_retry_demo(RETRY_DEMO_URLS, output_path=error_report_file)
+    print(json.dumps(retry_report["error_stats"], ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

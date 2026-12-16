@@ -9,8 +9,17 @@ from urllib.parse import urlparse
 import aiohttp
 
 from crawler.crawler_queue import CrawlerQueue
+from crawler.errors import (
+    CircuitBreakerOpenError,
+    CrawlerError,
+    NetworkError,
+    PermanentError,
+    TransientError,
+    classify_error,
+)
 from crawler.html_parser import HTMLParser
 from crawler.rate_limiter import RateLimiter
+from crawler.retry_strategy import CircuitBreaker, RetryStrategy, get_active_retry_context
 from crawler.robots_parser import RobotsParser
 from crawler.semaphore_manager import SemaphoreManager
 
@@ -25,6 +34,7 @@ class AsyncCrawler:
         max_concurrent: int = 10,
         connect_timeout: float = 10.0,
         read_timeout: float = 30.0,
+        total_timeout: float | None = None,
         log: logging.Logger | None = None,
         parser: HTMLParser | None = None,
         max_depth: int = 2,
@@ -44,6 +54,8 @@ class AsyncCrawler:
         user_agents: list[str] | None = None,
         rate_limiter: RateLimiter | None = None,
         robots_parser: RobotsParser | None = None,
+        retry_strategy: RetryStrategy | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
     ):
         if not isinstance(max_concurrent, int) or isinstance(max_concurrent, bool) or max_concurrent < 1:
             raise ValueError("max_concurrent must be an integer >= 1")
@@ -66,11 +78,20 @@ class AsyncCrawler:
                 or value <= 0
             ):
                 raise ValueError(f"{name} must be a positive finite number")
+        if total_timeout is not None:
+            if (
+                not isinstance(total_timeout, (int, float))
+                or isinstance(total_timeout, bool)
+                or not math.isfinite(total_timeout)
+                or total_timeout <= 0
+            ):
+                raise ValueError("total_timeout must be a positive finite number")
 
         self.max_concurrent = max_concurrent
         self.max_depth = max_depth
         self.connect_timeout = float(connect_timeout)
         self.read_timeout = float(read_timeout)
+        self.total_timeout = float(total_timeout) if total_timeout is not None else None
         self.include_patterns = list(include_patterns) if include_patterns else []
         self.exclude_patterns = list(exclude_patterns) if exclude_patterns else []
         self.respect_robots = respect_robots
@@ -112,10 +133,16 @@ class AsyncCrawler:
         )
         self._robots_locks: dict[str, asyncio.Lock] = {}
 
+        self.retry_strategy: RetryStrategy | None = retry_strategy
+        self.circuit_breaker: CircuitBreaker | None = circuit_breaker
+
         self.visited_urls: set[str] = set()
         self.failed_urls: dict[str, str] = {}
         self.processed_urls: dict[str, dict] = {}
         self.blocked_urls: set[str] = set()
+        self.error_records: list[dict] = []
+        self.permanent_error_urls: set[str] = set()
+        self._errors_by_type: dict[str, int] = {}
 
         self._total_requests: int = 0
         self._total_delay: float = 0.0
@@ -137,14 +164,17 @@ class AsyncCrawler:
     def _log_error(self, url: str, error: Exception) -> None:
         self._logger.error("Failed to fetch URL: %s (%s: %s)", url, type(error).__name__, error)
 
+    def _build_timeout(self, scale: float = 1.0) -> aiohttp.ClientTimeout:
+        return aiohttp.ClientTimeout(
+            total=self.total_timeout * scale if self.total_timeout is not None else None,
+            sock_connect=self.connect_timeout * scale,
+            sock_read=self.read_timeout * scale,
+        )
+
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             connector = aiohttp.TCPConnector(limit=self.max_concurrent)
-            timeout = aiohttp.ClientTimeout(
-                sock_connect=self.connect_timeout,
-                sock_read=self.read_timeout,
-            )
-            self._session = aiohttp.ClientSession(connector=connector, timeout=timeout)
+            self._session = aiohttp.ClientSession(connector=connector, timeout=self._build_timeout(1.0))
         return self._session
 
     async def __aenter__(self):
@@ -166,19 +196,33 @@ class AsyncCrawler:
             if not self.robots_parser.is_cached(domain):
                 await self.robots_parser.fetch_robots(url, session=session, user_agent=ua)
 
-    async def _fetch_url_with_error(self, url: str) -> tuple[str | None, str | None]:
-        session = await self._get_session()
-        ua = self._next_user_agent()
-        domain = urlparse(url).netloc.lower() or "default"
-        crawl_delay = 0.0
+    def _record_crawler_error(self, url: str, classified: CrawlerError, attempts: int) -> None:
+        err_type = type(classified).__name__
+        self._errors_by_type[err_type] = self._errors_by_type.get(err_type, 0) + 1
+        if isinstance(classified, PermanentError):
+            self.permanent_error_urls.add(url)
+        self.error_records.append({
+            "url": url,
+            "error_type": err_type,
+            "status_code": classified.status_code,
+            "message": str(classified),
+            "attempts": attempts,
+        })
 
-        if self.respect_robots:
-            await self._ensure_robots(url, session, ua)
-            if not self.robots_parser.can_fetch(url, ua):
-                self.blocked_urls.add(url)
-                self._logger.warning("Blocked by robots.txt: %s (User-Agent=%s)", url, ua)
-                return None, "Blocked by robots.txt"
-            crawl_delay = self.robots_parser.get_crawl_delay(ua, url)
+    async def _perform_single_fetch(
+        self,
+        url: str,
+        session: aiohttp.ClientSession,
+        domain: str,
+        ua: str,
+        crawl_delay: float,
+        timeout_scale: float = 1.0,
+    ) -> str:
+        if self.circuit_breaker is not None and not self.circuit_breaker.can_execute(domain):
+            raise CircuitBreakerOpenError(
+                f"Circuit breaker is open for domain {domain}",
+                url=url,
+            )
 
         async with self.semaphore_manager.acquire(url):
             delay_used = 0.0
@@ -195,31 +239,86 @@ class AsyncCrawler:
 
             self._log_start(url)
             headers = {"User-Agent": ua}
+            req_timeout = self._build_timeout(timeout_scale)
             try:
-                async with session.get(url, headers=headers) as response:
+                async with session.get(url, headers=headers, timeout=req_timeout) as response:
                     response.raise_for_status()
                     text = await response.text()
                     if self.rate_limiter is not None:
                         self.rate_limiter.record_success(domain)
+                    if self.circuit_breaker is not None:
+                        self.circuit_breaker.record_success(domain)
                     self._log_success(url, response.status, len(text))
-                    return text, None
-            except aiohttp.ClientResponseError as error:
+                    return text
+            except (aiohttp.ClientResponseError, asyncio.TimeoutError, aiohttp.ClientError) as error:
                 if self.rate_limiter is not None:
                     self.rate_limiter.record_error(domain)
+                classified = classify_error(error, url=url)
+                if self.circuit_breaker is not None and isinstance(classified, (TransientError, NetworkError)):
+                    self.circuit_breaker.record_failure(domain)
                 self._log_error(url, error)
-                return None, f"{type(error).__name__}: {error}"
-            except asyncio.TimeoutError as error:
-                if self.rate_limiter is not None:
-                    self.rate_limiter.record_error(domain)
-                self._log_error(url, error)
-                return None, f"{type(error).__name__}: {error}"
-            except aiohttp.ClientError as error:
-                if self.rate_limiter is not None:
-                    self.rate_limiter.record_error(domain)
-                self._log_error(url, error)
-                return None, f"{type(error).__name__}: {error}"
+                raise classified from error
 
-    async def fetch_url(self, url: str) -> str | None:
+    async def _fetch_url_with_error(self, url: str) -> tuple[str | None, str | None]:
+        session = await self._get_session()
+        ua = self._next_user_agent()
+        domain = urlparse(url).netloc.lower() or "default"
+        crawl_delay = 0.0
+
+        if self.respect_robots:
+            await self._ensure_robots(url, session, ua)
+            if not self.robots_parser.can_fetch(url, ua):
+                self.blocked_urls.add(url)
+                self._logger.warning("Blocked by robots.txt: %s (User-Agent=%s)", url, ua)
+                return None, "Blocked by robots.txt"
+            crawl_delay = self.robots_parser.get_crawl_delay(ua, url)
+
+        if self.retry_strategy is None:
+            active_retry = get_active_retry_context()
+            timeout_scale = (
+                active_retry[0].get_timeout_scale(active_retry[1])
+                if active_retry is not None
+                else 1.0
+            )
+            try:
+                text = await self._perform_single_fetch(url, session, domain, ua, crawl_delay, timeout_scale)
+                return text, None
+            except CrawlerError as error:
+                self._record_crawler_error(url, error, attempts=1)
+                if active_retry is not None:
+                    raise
+                orig = error.original_error or error
+                return None, f"{type(orig).__name__}: {orig}"
+
+        attempt_counter = 0
+
+        async def _attempt() -> str:
+            nonlocal attempt_counter
+            scale = self.retry_strategy.get_timeout_scale(attempt_counter)
+            attempt_counter += 1
+            return await self._perform_single_fetch(url, session, domain, ua, crawl_delay, scale)
+
+        try:
+            text = await self.retry_strategy.execute_with_retry(_attempt, url=url)
+            return text, None
+        except CrawlerError as error:
+            self._record_crawler_error(url, error, attempts=max(1, attempt_counter))
+            return None, f"{type(error).__name__}: {error}"
+
+    async def fetch_url(self, url: str, raise_on_error: bool = False) -> str | None:
+        if raise_on_error:
+            session = await self._get_session()
+            ua = self._next_user_agent()
+            domain = urlparse(url).netloc.lower() or "default"
+            crawl_delay = 0.0
+            if self.respect_robots:
+                await self._ensure_robots(url, session, ua)
+                if not self.robots_parser.can_fetch(url, ua):
+                    self.blocked_urls.add(url)
+                    self._logger.warning("Blocked by robots.txt: %s (User-Agent=%s)", url, ua)
+                    raise PermanentError("Blocked by robots.txt", url=url)
+                crawl_delay = self.robots_parser.get_crawl_delay(ua, url)
+            return await self._perform_single_fetch(url, session, domain, ua, crawl_delay, 1.0)
         text, _ = await self._fetch_url_with_error(url)
         return text
 
@@ -250,6 +349,31 @@ class AsyncCrawler:
             "avg_delay": avg_delay,
             "total_delay": round(self._total_delay, 4),
             "blocked_by_robots": len(self.blocked_urls),
+        }
+
+    def get_error_stats(self) -> dict:
+        retry_stats = (
+            self.retry_strategy.get_stats()
+            if self.retry_strategy is not None
+            else {
+                "errors_by_type": dict(self._errors_by_type),
+                "total_errors": sum(self._errors_by_type.values()),
+                "total_retries": 0,
+                "successful_retries": 0,
+                "avg_retry_delay": 0.0,
+                "permanent_error_urls": sorted(self.permanent_error_urls),
+            }
+        )
+        perm_urls = sorted(self.permanent_error_urls | set(retry_stats.get("permanent_error_urls", [])))
+        return {
+            "errors_by_type": retry_stats["errors_by_type"],
+            "total_errors": retry_stats["total_errors"],
+            "total_retries": retry_stats["total_retries"],
+            "successful_retries": retry_stats["successful_retries"],
+            "avg_retry_delay": retry_stats["avg_retry_delay"],
+            "permanent_error_urls": perm_urls,
+            "circuit_breaker": self.circuit_breaker.get_stats() if self.circuit_breaker is not None else None,
+            "error_records": list(self.error_records),
         }
 
     @staticmethod
