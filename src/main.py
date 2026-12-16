@@ -25,6 +25,12 @@ CRAWL_START_URLS = [
     "https://httpbin.org/links/5/0",
 ]
 
+POLITE_DEMO_URLS = [
+    "https://httpbin.org/html",
+    "https://httpbin.org/deny",
+    "https://httpbin.org/links/3/0",
+]
+
 
 async def run_sequential(urls: list[str]) -> tuple[dict[str, str], float]:
     start = time.perf_counter()
@@ -105,6 +111,47 @@ async def run_crawl_demo(
     return payload
 
 
+async def run_polite_crawl_demo(
+    start_urls: list[str],
+    max_concurrent: int = 5,
+    requests_per_second: float = 2.0,
+    min_delay: float = 0.5,
+    jitter: float = 0.1,
+    user_agent: str = "MyBot/1.0",
+    max_depth: int = 1,
+    max_pages: int = 10,
+) -> dict:
+    def on_progress(stats: dict) -> None:
+        print(
+            f"  [polite] processed={stats['processed']} | failed={stats['failed']} | "
+            f"blocked={stats['blocked_by_robots']} | req/s={stats['requests_per_second']:.2f} | "
+            f"avg_delay={stats['avg_delay']:.3f}s"
+        )
+
+    async with AsyncCrawler(
+        max_concurrent=max_concurrent,
+        requests_per_second=requests_per_second,
+        respect_robots=True,
+        min_delay=min_delay,
+        jitter=jitter,
+        user_agent=user_agent,
+        max_depth=max_depth,
+        connect_timeout=5.0,
+        read_timeout=10.0,
+    ) as crawler:
+        results = await crawler.crawl(
+            start_urls=start_urls,
+            max_pages=max_pages,
+            same_domain_only=True,
+            progress_callback=on_progress,
+        )
+        return {
+            "processed_urls": list(results),
+            "blocked_urls": sorted(crawler.blocked_urls),
+            "politeness_stats": crawler.get_politeness_stats(),
+        }
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -145,6 +192,10 @@ async def main() -> None:
         f"Crawl finished: processed={crawl_report['queue_stats']['processed']}, "
         f"failed={crawl_report['queue_stats']['failed']}, saved to {output_file}"
     )
+
+    print("\nPolite crawl demo (robots.txt + rate limiting):")
+    polite_report = await run_polite_crawl_demo(POLITE_DEMO_URLS)
+    print(json.dumps(polite_report, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

@@ -334,5 +334,140 @@ class AsyncCrawlerCrawlTest(unittest.IsolatedAsyncioTestCase):
                 await crawler.crawl([f"{self.base1}/"], include_patterns=["[invalid"])
 
 
+class AsyncCrawlerPolitenessTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hits: dict[str, int] = {}
+        self.seen_user_agents: list[str] = []
+        self.robots_txt = (
+            "User-agent: *\n"
+            "Disallow: /blocked\n"
+            "Crawl-delay: 0.05\n"
+            "\n"
+            "User-agent: RestrictedBot\n"
+            "Disallow: /only-for-others\n"
+        )
+
+        app = web.Application()
+        app.router.add_get("/robots.txt", self._handle_robots)
+        app.router.add_get("/{tail:.*}", self._handle_page)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await self.site.start()
+        port = self.site._server.sockets[0].getsockname()[1]
+        self.base_url = f"http://127.0.0.1:{port}"
+
+    async def asyncTearDown(self):
+        await self.runner.cleanup()
+
+    async def _handle_robots(self, request: web.Request) -> web.Response:
+        self.hits["/robots.txt"] = self.hits.get("/robots.txt", 0) + 1
+        return web.Response(text=self.robots_txt, content_type="text/plain")
+
+    async def _handle_page(self, request: web.Request) -> web.Response:
+        path = request.path
+        self.hits[path] = self.hits.get(path, 0) + 1
+        self.seen_user_agents.append(request.headers.get("User-Agent", ""))
+        if path == "/fail":
+            return web.Response(status=500, text="Error")
+        if path == "/":
+            return web.Response(
+                text=(
+                    "<html><head><title>Home</title></head><body>"
+                    "<a href='/allowed'>Allowed</a>"
+                    "<a href='/blocked'>Blocked</a>"
+                    "<a href='/only-for-others'>Others</a>"
+                    "</body></html>"
+                ),
+                content_type="text/html",
+            )
+        return web.Response(
+            text=f"<html><head><title>{path}</title></head><body>{path}</body></html>",
+            content_type="text/html",
+        )
+
+    def test_invalid_politeness_init_params(self):
+        with self.assertRaises(ValueError):
+            AsyncCrawler(respect_robots="yes")
+        with self.assertRaises(ValueError):
+            AsyncCrawler(user_agent="   ")
+        with self.assertRaises(ValueError):
+            AsyncCrawler(user_agents=[])
+        with self.assertRaises(ValueError):
+            AsyncCrawler(user_agents=["Valid/1.0", ""])
+
+    async def test_crawl_respects_robots_and_blocks_disallowed_urls(self):
+        progress_events: list[dict] = []
+        async with AsyncCrawler(
+            max_concurrent=4,
+            requests_per_second=20.0,
+            respect_robots=True,
+            user_agent="MyBot/1.0",
+            max_depth=1,
+        ) as crawler:
+            with self.assertLogs("crawler.async_crawler", level=logging.WARNING) as logs:
+                results = await crawler.crawl(
+                    start_urls=[f"{self.base_url}/"],
+                    max_pages=10,
+                    same_domain_only=True,
+                    progress_callback=progress_events.append,
+                )
+
+            stats = crawler.get_politeness_stats()
+
+        self.assertEqual(self.hits.get("/robots.txt"), 1)
+        self.assertIn(f"{self.base_url}/", results)
+        self.assertIn(f"{self.base_url}/allowed", results)
+        self.assertIn(f"{self.base_url}/only-for-others", results)
+        self.assertNotIn(f"{self.base_url}/blocked", results)
+        self.assertEqual(self.hits.get("/blocked", 0), 0)
+        self.assertIn(f"{self.base_url}/blocked", crawler.blocked_urls)
+        self.assertEqual(stats["blocked_by_robots"], 1)
+        self.assertGreater(stats["avg_delay"], 0.0)
+        self.assertIn("Blocked by robots.txt", "\n".join(logs.output))
+        self.assertTrue(all(ua == "MyBot/1.0" for ua in self.seen_user_agents))
+        self.assertEqual(progress_events[-1]["blocked_by_robots"], 1)
+
+    async def test_user_agent_specific_robots_and_rotation(self):
+        async with AsyncCrawler(
+            max_concurrent=1,
+            respect_robots=True,
+            user_agent="RestrictedBot/2.0",
+        ) as crawler:
+            blocked = await crawler.fetch_url(f"{self.base_url}/only-for-others")
+            allowed = await crawler.fetch_url(f"{self.base_url}/blocked")
+
+        self.assertIsNone(blocked)
+        self.assertIsNotNone(allowed)
+        self.assertEqual(self.hits.get("/only-for-others", 0), 0)
+
+        self.seen_user_agents.clear()
+        agents = ["BotA/1.0", "BotB/1.0"]
+        async with AsyncCrawler(max_concurrent=1, user_agents=agents) as crawler:
+            await crawler.fetch_url(f"{self.base_url}/p1")
+            await crawler.fetch_url(f"{self.base_url}/p2")
+            await crawler.fetch_url(f"{self.base_url}/p3")
+
+        self.assertEqual(self.seen_user_agents, ["BotA/1.0", "BotB/1.0", "BotA/1.0"])
+
+    async def test_min_delay_and_error_backoff(self):
+        start = time.monotonic()
+        async with AsyncCrawler(
+            max_concurrent=1,
+            requests_per_second=100.0,
+            min_delay=0.05,
+            backoff_factor=2.0,
+            max_backoff=0.2,
+        ) as crawler:
+            await crawler.fetch_url(f"{self.base_url}/a")
+            await crawler.fetch_url(f"{self.base_url}/fail")
+            self.assertGreater(crawler.rate_limiter.get_backoff_delay(self.base_url), 0.0)
+            await crawler.fetch_url(f"{self.base_url}/b")
+            self.assertEqual(crawler.rate_limiter.get_backoff_delay(self.base_url), 0.0)
+
+        elapsed = time.monotonic() - start
+        self.assertGreaterEqual(elapsed, 0.09)
+
+
 if __name__ == "__main__":
     unittest.main()
