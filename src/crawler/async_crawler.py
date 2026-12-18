@@ -4,6 +4,7 @@ import math
 import re
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import aiohttp
@@ -22,6 +23,7 @@ from crawler.rate_limiter import RateLimiter
 from crawler.retry_strategy import CircuitBreaker, RetryStrategy, get_active_retry_context
 from crawler.robots_parser import RobotsParser
 from crawler.semaphore_manager import SemaphoreManager
+from crawler.storage import DataStorage
 
 logger = logging.getLogger(__name__)
 
@@ -56,11 +58,15 @@ class AsyncCrawler:
         robots_parser: RobotsParser | None = None,
         retry_strategy: RetryStrategy | None = None,
         circuit_breaker: CircuitBreaker | None = None,
+        storage: DataStorage | None = None,
+        storage_batch_size: int = 1,
     ):
         if not isinstance(max_concurrent, int) or isinstance(max_concurrent, bool) or max_concurrent < 1:
             raise ValueError("max_concurrent must be an integer >= 1")
         if not isinstance(max_depth, int) or isinstance(max_depth, bool) or max_depth < 0:
             raise ValueError("max_depth must be an integer >= 0")
+        if not isinstance(storage_batch_size, int) or isinstance(storage_batch_size, bool) or storage_batch_size < 1:
+            raise ValueError("storage_batch_size must be an integer >= 1")
         if not isinstance(respect_robots, bool):
             raise ValueError("respect_robots must be a boolean")
         if not isinstance(user_agent, str) or not user_agent.strip():
@@ -135,6 +141,11 @@ class AsyncCrawler:
 
         self.retry_strategy: RetryStrategy | None = retry_strategy
         self.circuit_breaker: CircuitBreaker | None = circuit_breaker
+        self.storage: DataStorage | None = storage
+        self.storage_batch_size: int = storage_batch_size
+        self._storage_buffer: list[dict] = []
+        self._storage_lock = asyncio.Lock()
+        self.storage_errors: int = 0
 
         self.visited_urls: set[str] = set()
         self.failed_urls: dict[str, str] = {}
@@ -217,7 +228,7 @@ class AsyncCrawler:
         ua: str,
         crawl_delay: float,
         timeout_scale: float = 1.0,
-    ) -> str:
+    ) -> tuple[str, int, str]:
         if self.circuit_breaker is not None and not self.circuit_breaker.can_execute(domain):
             raise CircuitBreakerOpenError(
                 f"Circuit breaker is open for domain {domain}",
@@ -244,12 +255,14 @@ class AsyncCrawler:
                 async with session.get(url, headers=headers, timeout=req_timeout) as response:
                     response.raise_for_status()
                     text = await response.text()
+                    status_code = response.status
+                    content_type = response.headers.get("Content-Type", "")
                     if self.rate_limiter is not None:
                         self.rate_limiter.record_success(domain)
                     if self.circuit_breaker is not None:
                         self.circuit_breaker.record_success(domain)
-                    self._log_success(url, response.status, len(text))
-                    return text
+                    self._log_success(url, status_code, len(text))
+                    return text, status_code, content_type
             except (aiohttp.ClientResponseError, asyncio.TimeoutError, aiohttp.ClientError) as error:
                 if self.rate_limiter is not None:
                     self.rate_limiter.record_error(domain)
@@ -259,7 +272,7 @@ class AsyncCrawler:
                 self._log_error(url, error)
                 raise classified from error
 
-    async def _fetch_url_with_error(self, url: str) -> tuple[str | None, str | None]:
+    async def _fetch_with_meta(self, url: str) -> tuple[str | None, int | None, str, str | None]:
         session = await self._get_session()
         ua = self._next_user_agent()
         domain = urlparse(url).netloc.lower() or "default"
@@ -270,7 +283,7 @@ class AsyncCrawler:
             if not self.robots_parser.can_fetch(url, ua):
                 self.blocked_urls.add(url)
                 self._logger.warning("Blocked by robots.txt: %s (User-Agent=%s)", url, ua)
-                return None, "Blocked by robots.txt"
+                return None, None, "", "Blocked by robots.txt"
             crawl_delay = self.robots_parser.get_crawl_delay(ua, url)
 
         if self.retry_strategy is None:
@@ -281,29 +294,82 @@ class AsyncCrawler:
                 else 1.0
             )
             try:
-                text = await self._perform_single_fetch(url, session, domain, ua, crawl_delay, timeout_scale)
-                return text, None
+                text, status_code, content_type = await self._perform_single_fetch(
+                    url, session, domain, ua, crawl_delay, timeout_scale
+                )
+                return text, status_code, content_type, None
             except CrawlerError as error:
                 self._record_crawler_error(url, error, attempts=1)
                 if active_retry is not None:
                     raise
                 orig = error.original_error or error
-                return None, f"{type(orig).__name__}: {orig}"
+                return None, error.status_code, "", f"{type(orig).__name__}: {orig}"
 
         attempt_counter = 0
 
-        async def _attempt() -> str:
+        async def _attempt() -> tuple[str, int, str]:
             nonlocal attempt_counter
             scale = self.retry_strategy.get_timeout_scale(attempt_counter)
             attempt_counter += 1
             return await self._perform_single_fetch(url, session, domain, ua, crawl_delay, scale)
 
         try:
-            text = await self.retry_strategy.execute_with_retry(_attempt, url=url)
-            return text, None
+            text, status_code, content_type = await self.retry_strategy.execute_with_retry(_attempt, url=url)
+            return text, status_code, content_type, None
         except CrawlerError as error:
             self._record_crawler_error(url, error, attempts=max(1, attempt_counter))
-            return None, f"{type(error).__name__}: {error}"
+            return None, error.status_code, "", f"{type(error).__name__}: {error}"
+
+    async def _fetch_url_with_error(self, url: str) -> tuple[str | None, str | None]:
+        text, _, _, error = await self._fetch_with_meta(url)
+        return text, error
+
+    async def _save_to_storage(self, record: dict) -> None:
+        if self.storage is None:
+            return
+        async with self._storage_lock:
+            if self.storage_batch_size <= 1:
+                try:
+                    await self.storage.save(record)
+                except Exception as error:
+                    self.storage_errors += 1
+                    self._logger.error(
+                        "Failed to save record for %s (%s: %s)",
+                        record.get("url", ""),
+                        type(error).__name__,
+                        error,
+                    )
+                return
+            self._storage_buffer.append(record)
+            if len(self._storage_buffer) >= self.storage_batch_size:
+                await self._flush_storage_locked()
+
+    async def _flush_storage_locked(self) -> None:
+        if self.storage is None or not self._storage_buffer:
+            return
+        batch = list(self._storage_buffer)
+        self._storage_buffer.clear()
+        try:
+            await self.storage.save_batch(batch)
+        except Exception as error:
+            self.storage_errors += 1
+            self._logger.error(
+                "Failed to save batch of %d record(s) (%s: %s)",
+                len(batch),
+                type(error).__name__,
+                error,
+            )
+
+    async def flush_storage(self) -> None:
+        if self.storage is None:
+            return
+        async with self._storage_lock:
+            await self._flush_storage_locked()
+            try:
+                await self.storage.flush()
+            except Exception as error:
+                self.storage_errors += 1
+                self._logger.error("Failed to flush storage (%s: %s)", type(error).__name__, error)
 
     async def fetch_url(self, url: str, raise_on_error: bool = False) -> str | None:
         if raise_on_error:
@@ -318,7 +384,8 @@ class AsyncCrawler:
                     self._logger.warning("Blocked by robots.txt: %s (User-Agent=%s)", url, ua)
                     raise PermanentError("Blocked by robots.txt", url=url)
                 crawl_delay = self.robots_parser.get_crawl_delay(ua, url)
-            return await self._perform_single_fetch(url, session, domain, ua, crawl_delay, 1.0)
+            text, _, _ = await self._perform_single_fetch(url, session, domain, ua, crawl_delay, 1.0)
+            return text
         text, _ = await self._fetch_url_with_error(url)
         return text
 
@@ -330,10 +397,14 @@ class AsyncCrawler:
         return {url: content for url, content in zip(unique_urls, contents) if content is not None}
 
     async def fetch_and_parse(self, url: str, same_domain_only: bool = False) -> dict | None:
-        html = await self.fetch_url(url)
+        html, status_code, content_type, _ = await self._fetch_with_meta(url)
         if html is None:
             return None
-        return await self.parser.parse_html(html, url, same_domain_only=same_domain_only)
+        parsed = await self.parser.parse_html(html, url, same_domain_only=same_domain_only)
+        parsed["status_code"] = status_code
+        parsed["content_type"] = content_type
+        parsed["crawled_at"] = datetime.now(timezone.utc).isoformat()
+        return parsed
 
     def get_politeness_stats(self) -> dict:
         if self._total_requests == 0 or self._first_request_at is None:
@@ -501,7 +572,7 @@ class AsyncCrawler:
                     depth = queue.get_depth(url)
 
                 try:
-                    html, fetch_error = await self._fetch_url_with_error(url)
+                    html, status_code, content_type, fetch_error = await self._fetch_with_meta(url)
                     if html is None:
                         err_msg = fetch_error or "Unknown fetch error"
                         queue.mark_failed(url, err_msg)
@@ -509,8 +580,12 @@ class AsyncCrawler:
                     else:
                         parsed = await self.parser.parse_html(html, url, same_domain_only=False)
                         parsed["depth"] = depth
+                        parsed["status_code"] = status_code
+                        parsed["content_type"] = content_type
+                        parsed["crawled_at"] = datetime.now(timezone.utc).isoformat()
                         queue.mark_processed(url)
                         self.processed_urls[url] = parsed
+                        await self._save_to_storage(parsed)
 
                         if depth < effective_max_depth:
                             next_depth = depth + 1
@@ -556,9 +631,17 @@ class AsyncCrawler:
 
         workers = [asyncio.create_task(worker()) for _ in range(self.max_concurrent)]
         await asyncio.gather(*workers)
+        await self.flush_storage()
         return dict(self.processed_urls)
 
     async def close(self):
+        await self.flush_storage()
+        if self.storage is not None:
+            try:
+                await self.storage.close()
+            except Exception as error:
+                self.storage_errors += 1
+                self._logger.error("Failed to close storage (%s: %s)", type(error).__name__, error)
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None

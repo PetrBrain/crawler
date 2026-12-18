@@ -2,6 +2,7 @@ import asyncio
 import logging
 import socket
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from crawler.async_crawler import AsyncCrawler
 from crawler.errors import NetworkError, PermanentError, TransientError
 from crawler.retry_strategy import CircuitBreaker, RetryStrategy
+from crawler.storage import DataStorage, JSONStorage, SQLiteStorage
 
 
 class AsyncCrawlerTest(unittest.IsolatedAsyncioTestCase):
@@ -641,6 +643,89 @@ class AsyncCrawlerRetryTest(unittest.IsolatedAsyncioTestCase):
         stats = strategy.get_stats()
         self.assertEqual(stats["successful_retries"], 2)
         self.assertEqual(stats["permanent_error_urls"], [f"{self.base_url}/status/404"])
+
+
+class BrokenStorage(DataStorage):
+    async def save(self, data: dict) -> None:
+        raise OSError("write denied")
+
+    async def save_batch(self, items: list[dict]) -> None:
+        raise OSError("batch write denied")
+
+    async def read_all(self) -> list[dict]:
+        return []
+
+    async def close(self) -> None:
+        pass
+
+
+class AsyncCrawlerStorageTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp_dir.name)
+
+        app = web.Application()
+        app.router.add_get("/", self._handle_root)
+        app.router.add_get("/p/{name}", self._handle_page)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await self.site.start()
+        port = self.site._server.sockets[0].getsockname()[1]
+        self.base_url = f"http://127.0.0.1:{port}"
+
+    async def asyncTearDown(self):
+        await self.runner.cleanup()
+        self.tmp_dir.cleanup()
+
+    async def _handle_root(self, request: web.Request) -> web.Response:
+        return web.Response(
+            text="<html><head><title>Root</title></head><body><a href='/p/one'>1</a><a href='/p/two'>2</a></body></html>",
+            content_type="text/html",
+        )
+
+    async def _handle_page(self, request: web.Request) -> web.Response:
+        name = request.match_info["name"]
+        return web.Response(
+            text=f"<html><head><title>{name}</title></head><body>Page {name}</body></html>",
+            content_type="text/html",
+        )
+
+    async def test_crawl_auto_saves_to_json_and_sqlite_batch(self):
+        json_path = self.root / "out.json"
+        json_storage = JSONStorage(json_path)
+        async with AsyncCrawler(max_concurrent=3, max_depth=1, storage=json_storage) as crawler:
+            pages = await crawler.crawl([f"{self.base_url}/"], max_pages=10)
+
+        self.assertEqual(len(pages), 3)
+        saved_json = await json_storage.read_all()
+        self.assertEqual(len(saved_json), 3)
+        self.assertTrue(all(r["status_code"] == 200 for r in saved_json))
+        self.assertTrue(all("text/html" in r["content_type"] for r in saved_json))
+        self.assertTrue(all(bool(r["crawled_at"]) for r in saved_json))
+
+        db_path = self.root / "out.db"
+        db_storage = SQLiteStorage(db_path)
+        async with AsyncCrawler(
+            max_concurrent=3,
+            max_depth=1,
+            storage=db_storage,
+            storage_batch_size=2,
+        ) as crawler:
+            await crawler.crawl([f"{self.base_url}/"], max_pages=10)
+
+        reopened = SQLiteStorage(db_path)
+        saved_db = await reopened.read_all()
+        await reopened.close()
+        self.assertEqual(len(saved_db), 3)
+
+    async def test_crawl_continues_on_storage_error(self):
+        broken = BrokenStorage()
+        async with AsyncCrawler(max_concurrent=2, max_depth=1, storage=broken) as crawler:
+            with self.assertLogs("crawler.async_crawler", level=logging.ERROR):
+                pages = await crawler.crawl([f"{self.base_url}/"], max_pages=10)
+            self.assertEqual(len(pages), 3)
+            self.assertEqual(crawler.storage_errors, 3)
 
 
 if __name__ == "__main__":

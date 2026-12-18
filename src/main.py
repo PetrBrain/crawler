@@ -7,6 +7,7 @@ from pathlib import Path
 from crawler.async_crawler import AsyncCrawler
 from crawler.errors import NetworkError, TransientError
 from crawler.retry_strategy import CircuitBreaker, RetryStrategy
+from crawler.storage import CSVStorage, JSONStorage, SQLiteStorage
 
 DEMO_URLS = [
     "https://example.com",
@@ -198,6 +199,44 @@ async def run_retry_demo(
     return report
 
 
+async def run_storage_demo(urls: list[str], output_dir: Path) -> dict:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "storage_results.json"
+    csv_path = output_dir / "storage_results.csv"
+    db_path = output_dir / "storage_results.db"
+    for p in (json_path, csv_path, db_path):
+        p.unlink(missing_ok=True)
+
+    json_storage = JSONStorage(json_path, buffer_size=2)
+    async with AsyncCrawler(max_concurrent=3, storage=json_storage, storage_batch_size=2) as crawler:
+        pages = await crawler.crawl(start_urls=urls, max_pages=len(urls), max_depth=0)
+
+    records = list(pages.values())
+    csv_storage = CSVStorage(csv_path, buffer_size=2)
+    await csv_storage.save_batch(records)
+    await csv_storage.close()
+
+    sqlite_storage = SQLiteStorage(db_path, batch_size=2)
+    await sqlite_storage.init_db()
+    await sqlite_storage.save_batch(records)
+    db_rows = await sqlite_storage.read_all()
+    await sqlite_storage.close()
+
+    json_rows = await json_storage.read_all()
+    csv_rows = await csv_storage.read_all()
+    return {
+        "json_count": len(json_rows),
+        "csv_count": len(csv_rows),
+        "sqlite_count": len(db_rows),
+        "files": {
+            "json": str(json_path),
+            "csv": str(csv_path),
+            "sqlite": str(db_path),
+        },
+        "sample_record": db_rows[0] if db_rows else None,
+    }
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -248,6 +287,10 @@ async def main() -> None:
     print("\nRetry & error handling demo:")
     retry_report = await run_retry_demo(RETRY_DEMO_URLS, output_path=error_report_file)
     print(json.dumps(retry_report["error_stats"], ensure_ascii=False, indent=2))
+
+    print("\nStorage demo (JSON, CSV, SQLite):")
+    storage_report = await run_storage_demo(PARSE_DEMO_URLS, output_dir)
+    print(json.dumps(storage_report, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
