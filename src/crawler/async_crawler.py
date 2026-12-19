@@ -513,6 +513,7 @@ class AsyncCrawler:
         include_patterns: list[str] | None = None,
         exclude_patterns: list[str] | None = None,
         progress_callback: Callable[[dict], None] | None = None,
+        allowed_domains: list[str] | set[str] | None = None,
     ) -> dict[str, dict]:
         if not isinstance(max_pages, int) or isinstance(max_pages, bool) or max_pages < 1:
             raise ValueError("max_pages must be an integer >= 1")
@@ -532,16 +533,17 @@ class AsyncCrawler:
         queue = self._custom_queue if self._custom_queue is not None else CrawlerQueue()
         self.queue = queue
 
-        allowed_domains: set[str] = set()
+        effective_allowed_domains: set[str] = {d.lower().strip() for d in allowed_domains if d and d.strip()} if allowed_domains else set()
         normalized_starts: list[str] = []
         for raw_url in start_urls:
             clean = queue.normalize_url(raw_url)
             if self._is_valid_http_url(clean):
-                allowed_domains.add(urlparse(clean).netloc.lower())
+                if not allowed_domains:
+                    effective_allowed_domains.add(urlparse(clean).netloc.lower())
                 normalized_starts.append(clean)
 
         for url in normalized_starts:
-            if self._should_enqueue(url, allowed_domains, same_domain_only, include_regexes, exclude_regexes):
+            if self._should_enqueue(url, effective_allowed_domains, same_domain_only, include_regexes, exclude_regexes):
                 queue.add_url(url, priority=effective_max_depth, depth=0)
 
         if queue.is_empty():
@@ -597,7 +599,7 @@ class AsyncCrawler:
                                     continue
                                 if self._should_enqueue(
                                     clean_link,
-                                    allowed_domains,
+                                    effective_allowed_domains,
                                     same_domain_only,
                                     include_regexes,
                                     exclude_regexes,

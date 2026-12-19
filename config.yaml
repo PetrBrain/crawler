@@ -1,0 +1,39 @@
+start_urls:
+  - https://example.com
+sitemap_urls: []
+max_concurrent: 10
+max_per_domain: 5
+max_pages: 100
+max_depth: 2
+connect_timeout: 10.0
+read_timeout: 30.0
+rate_limit: 5.0
+min_delay: 0.0
+jitter: 0.0
+respect_robots: true
+user_agent: AsyncCrawler/1.0
+show_progress: true
+filters:
+  same_domain_only: true
+  allowed_domains: []
+  include_patterns: []
+  exclude_patterns: []
+storage:
+  type: json
+  output: output/results.json
+  batch_size: 10
+  encoding: utf-8
+logging:
+  level: INFO
+  file: output/crawler.log
+  max_bytes: 5242880
+  backup_count: 3
+  console: true
+retry:
+  enabled: true
+  max_retries: 3
+  backoff_factor: 2.0
+  base_delay: 0.5
+  max_delay: 30.0
+  circuit_breaker_threshold: 5
+  circuit_breaker_timeout: 30.0

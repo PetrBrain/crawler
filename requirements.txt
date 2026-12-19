@@ -3,3 +3,4 @@ aiofiles
 aiosqlite
 beautifulsoup4
 lxml
+PyYAML

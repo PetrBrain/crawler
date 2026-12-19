@@ -4,7 +4,9 @@ import logging
 import time
 from pathlib import Path
 
+from crawler.advanced_crawler import AdvancedCrawler
 from crawler.async_crawler import AsyncCrawler
+from crawler.config import CrawlerConfig, LoggingConfig, StorageConfig
 from crawler.errors import NetworkError, TransientError
 from crawler.retry_strategy import CircuitBreaker, RetryStrategy
 from crawler.storage import CSVStorage, JSONStorage, SQLiteStorage
@@ -237,6 +239,30 @@ async def run_storage_demo(urls: list[str], output_dir: Path) -> dict:
     }
 
 
+async def run_advanced_demo(config_path: Path, output_dir: Path) -> dict:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report_path = output_dir / "report.html"
+    stats_path = output_dir / "stats.json"
+    if config_path.exists():
+        crawler = AdvancedCrawler.from_config(config_path)
+    else:
+        cfg = CrawlerConfig(
+            start_urls=PARSE_DEMO_URLS,
+            max_pages=5,
+            max_depth=1,
+            storage=StorageConfig(type="json", output=str(output_dir / "advanced_results.json")),
+            logging=LoggingConfig(level="INFO", file=str(output_dir / "crawler.log")),
+        )
+        crawler = AdvancedCrawler(config=cfg)
+
+    async with crawler:
+        await crawler.crawl()
+        stats = crawler.get_stats()
+        crawler.export_to_json(stats_path)
+        crawler.export_to_html_report(report_path)
+    return stats
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -291,6 +317,11 @@ async def main() -> None:
     print("\nStorage demo (JSON, CSV, SQLite):")
     storage_report = await run_storage_demo(PARSE_DEMO_URLS, output_dir)
     print(json.dumps(storage_report, ensure_ascii=False, indent=2))
+
+    print("\nAdvancedCrawler demo (config + stats + HTML report):")
+    config_file = Path(__file__).resolve().parents[1] / "config.yaml"
+    adv_stats = await run_advanced_demo(config_file, output_dir)
+    print(json.dumps(adv_stats, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
