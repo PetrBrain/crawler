@@ -62,6 +62,13 @@ class RetryConfig:
 
 
 @dataclass
+class ReportConfig:
+    html_report: str | None = "output/report.html"
+    stats_json: str | None = "output/stats.json"
+    auto_open: bool = False
+
+
+@dataclass
 class CrawlerConfig:
     start_urls: list[str] = field(default_factory=list)
     sitemap_urls: list[str] = field(default_factory=list)
@@ -83,6 +90,7 @@ class CrawlerConfig:
     storage: StorageConfig = field(default_factory=StorageConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     retry: RetryConfig = field(default_factory=RetryConfig)
+    reports: ReportConfig = field(default_factory=ReportConfig)
 
     def __post_init__(self) -> None:
         if not isinstance(self.max_concurrent, int) or isinstance(self.max_concurrent, bool) or self.max_concurrent < 1:
@@ -158,6 +166,13 @@ class CrawlerConfig:
             circuit_breaker_timeout=float(retry_raw.get("circuit_breaker_timeout", 30.0)),
         )
 
+        reports_raw = data.get("reports") if isinstance(data.get("reports"), dict) else {}
+        reports_cfg = ReportConfig(
+            html_report=reports_raw.get("html_report", merged.get("html_report", "output/report.html")),
+            stats_json=reports_raw.get("stats_json", merged.get("stats_json", "output/stats.json")),
+            auto_open=bool(reports_raw.get("auto_open", merged.get("auto_open", False))),
+        )
+
         rate_limit = merged.get("rate_limit", merged.get("requests_per_second"))
         start_urls = merged.get("start_urls", merged.get("urls", []))
         sitemap_urls = merged.get("sitemap_urls", merged.get("sitemaps", []))
@@ -183,6 +198,7 @@ class CrawlerConfig:
             storage=storage,
             logging=log_cfg,
             retry=retry_cfg,
+            reports=reports_cfg,
         )
 
     @classmethod

@@ -15,8 +15,8 @@ __path__ = [str(_SRC_DIR / "crawler")]
 
 from crawler.advanced_crawler import AdvancedCrawler
 from crawler.async_crawler import AsyncCrawler
-from crawler.cli import build_config_from_args, build_parser, main, run_cli
-from crawler.config import CrawlerConfig, FilterConfig, LoggingConfig, RetryConfig, StorageConfig
+from crawler.cli import PRESETS, build_config_from_args, build_parser, main, run_cli
+from crawler.config import CrawlerConfig, FilterConfig, LoggingConfig, ReportConfig, RetryConfig, StorageConfig
 from crawler.crawler_queue import CrawlerQueue
 from crawler.errors import (
     CircuitBreakerOpenError,
@@ -53,9 +53,11 @@ __all__ = [
     "JSONStorage",
     "LoggingConfig",
     "NetworkError",
+    "PRESETS",
     "PermanentError",
     "ProgressMonitor",
     "RateLimiter",
+    "ReportConfig",
     "RetryConfig",
     "RetryStrategy",
     "RobotsParser",

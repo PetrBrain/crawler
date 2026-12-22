@@ -37,3 +37,7 @@ retry:
   max_delay: 30.0
   circuit_breaker_threshold: 5
   circuit_breaker_timeout: 30.0
+reports:
+  html_report: output/report.html
+  stats_json: output/stats.json
+  auto_open: false

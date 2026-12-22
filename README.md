@@ -1,11 +1,12 @@
 # Async Web Crawler
 
-Асинхронный веб-краулер на Python (`aiohttp`, `asyncio`, `BeautifulSoup4`/`lxml`, `aiofiles`, `aiosqlite`, `PyYAML`) с поддержкой очереди с приоритетами, ограничением параллелизма, `robots.txt`, rate limiting, повторными попытками, circuit breaker, слоем хранения (JSON / JSONL / CSV / SQLite), `sitemap.xml`, расширенной статистикой, HTML-отчётами и CLI.
+Асинхронный веб-краулер на Python (`aiohttp`, `asyncio`, `BeautifulSoup4`/`lxml`, `aiofiles`, `aiosqlite`, `PyYAML`) с поддержкой очереди с приоритетами, ограничением параллелизма, `robots.txt`, rate limiting, повторными попытками, circuit breaker (временная блокировка запросов к недоступному домену после серии ошибок), слоем хранения (JSON / JSONL / CSV / SQLite), `sitemap.xml`, расширенной статистикой, HTML-отчётами и CLI.
 
 ## Архитектура проекта
 
 ```text
 crawler/
+├── Makefile                        # Короткие команды запуска (make demo/run/test/...)
 ├── crawler.py                      # CLI-интерфейс (argparse)
 ├── config.yaml                     # Пример YAML-конфигурации
 ├── requirements.txt                # Зависимости проекта
@@ -44,30 +45,76 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+## Быстрый запуск через `Makefile`
+
+```bash
+make help                                              # список всех команд по уровням
+make demo                                              # уровень 1: демо + открыть HTML-отчёт
+make run                                               # уровень 1: запуск по config.yaml
+make crawl URL=https://example.com                     # уровень 2: обход URL с отчётом
+make fast URL=https://example.com MAX_PAGES=100        # уровень 2: пресет fast
+make polite URL=https://example.com MAX_PAGES=50       # уровень 2: пресет polite (SQLite + robots.txt)
+make sitemap SITEMAP=https://example.com/sitemap.xml   # уровень 3: sitemap + rate limit + лог
+make test                                              # прогон всех тестов
+```
+
 ## Использование CLI
 
-Базовый запуск:
+Интерфейс построен по принципу трёх уровней — от запуска одной короткой командой до полной настройки всех параметров.
+
+### Уровень 1 — быстрый старт (одна команда)
+
+Запуск вообще без параметров (автоматически берёт `config.yaml`, сохраняет результаты и формирует `output/report.html`):
 
 ```bash
-python crawler.py --urls https://example.com --max-pages 100 --output output/results.json
+python crawler.py
 ```
 
-Запуск с конфигурационным файлом, экспортом статистики и HTML-отчёта:
+Запуск встроенного демо-сценария и сразу открыть HTML-отчёт в браузере:
 
 ```bash
-python crawler.py --config config.yaml --stats-json output/stats.json --html-report output/report.html
+python crawler.py --preset demo --open
 ```
 
-Запуск по `sitemap.xml` с сохранением в SQLite и ограничением скорости:
+Запуск по любому сайту без флагов (результаты и `output/report.html` создаются автоматически):
 
 ```bash
-python crawler.py --sitemap https://example.com/sitemap.xml --max-pages 50 --rate-limit 2.0 --respect-robots --output output/crawler.db --log-file output/crawler.log
+python crawler.py https://example.com --open
+```
+
+Доступные встроенные пресеты (`--preset`):
+- `demo` — быстрый демонстрационный прогон на нескольких тестовых URL с HTML-отчётом;
+- `fast` — высокая параллельность (`max_concurrent=25`), сохранение в JSON;
+- `polite` — вежливый режим (`robots.txt`, `2 req/s`), сохранение в SQLite.
+
+### Уровень 2 — базовая настройка
+
+Изменить URL, лимит страниц или пресет:
+
+```bash
+python crawler.py https://example.com --preset polite --max-pages 30 --open
+```
+
+Или указать свой файл конфигурации (пути к результатам и отчётам задаются внутри `config.yaml`):
+
+```bash
+python crawler.py --config config.yaml
+```
+
+### Уровень 3 — продвинутый режим (все параметры)
+
+```bash
+python crawler.py --sitemap https://example.com/sitemap.xml --max-pages 50 --max-depth 2 --max-concurrent 10 --rate-limit 2.0 --respect-robots --output output/crawler.db --log-file output/crawler.log --stats-json output/stats.json --html-report output/report.html
 ```
 
 ### Основные параметры CLI
 
 | Параметр | Описание |
 | --- | --- |
+| `URL [URL ...]` | Позиционные стартовые URL (короткая запись вместо `--urls`) |
+| `--preset {demo,fast,polite}` | Готовый встроенный профиль настроек |
+| `--open` | Автоматически открыть готовый HTML-отчёт в браузере |
+| `--no-report` | Отключить автоматическую генерацию HTML/JSON отчётов |
 | `--urls URL [URL ...]` | Стартовые URL для краулинга |
 | `--sitemap URL [URL ...]` | URL файлов `sitemap.xml` / sitemap index |
 | `--max-pages N` | Максимальное количество страниц |
@@ -161,6 +208,10 @@ retry:
   max_delay: 30.0
   circuit_breaker_threshold: 5
   circuit_breaker_timeout: 30.0
+reports:
+  html_report: output/report.html
+  stats_json: output/stats.json
+  auto_open: false
 ```
 
 Тип хранилища (`storage.type`): `json`, `jsonl`, `csv`, `sqlite`, `none`. При указании только `output` тип определяется автоматически по расширению файла.

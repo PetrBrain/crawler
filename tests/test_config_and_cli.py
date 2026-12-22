@@ -1,17 +1,19 @@
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from aiohttp import web
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "src"))
 
-from crawler.cli import run_cli
+from crawler.cli import build_config_from_args, build_parser, run_cli
 from crawler.config import CrawlerConfig
 from crawler.logging_config import close_logger_handlers, setup_logging
 from crawler.progress import ProgressMonitor
@@ -170,6 +172,66 @@ class CliEndToEndTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertIn("--urls", proc.stdout)
             self.assertIn("--respect-robots", proc.stdout)
+            self.assertIn("--preset", proc.stdout)
+            self.assertIn("--open", proc.stdout)
+
+    async def test_cli_positional_url_generates_default_reports_and_presets(self):
+        parser = build_parser()
+        demo_cfg = build_config_from_args(parser.parse_args(["--preset", "demo"]))
+        self.assertGreaterEqual(len(demo_cfg.start_urls), 1)
+        self.assertEqual(demo_cfg.reports.html_report, "output/report.html")
+
+        polite_cfg = build_config_from_args(parser.parse_args(["--preset", "polite", f"{self.base_url}/"]))
+        self.assertTrue(polite_cfg.respect_robots)
+        self.assertEqual(polite_cfg.storage.type, "sqlite")
+        self.assertEqual(polite_cfg.start_urls, [f"{self.base_url}/"])
+
+        zero_arg_cfg = build_config_from_args(parser.parse_args([]))
+        self.assertGreaterEqual(len(zero_arg_cfg.start_urls), 1)
+        self.assertEqual(zero_arg_cfg.reports.html_report, "output/report.html")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                with patch("crawler.cli.webbrowser.open") as mock_open:
+                    stats = await run_cli([f"{self.base_url}/", "--open", "--no-progress"])
+                self.assertEqual(stats["successful"], 2)
+                self.assertTrue((Path(tmp) / "output" / "results.json").exists())
+                self.assertTrue((Path(tmp) / "output" / "stats.json").exists())
+                self.assertTrue((Path(tmp) / "output" / "report.html").exists())
+                mock_open.assert_called_once()
+            finally:
+                os.chdir(old_cwd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            out_path = Path(tmp) / "out.json"
+            rep_path = Path(tmp) / "auto_report.html"
+            cfg_path.write_text(
+                f"start_urls:\n"
+                f"  - {self.base_url}/\n"
+                f"max_pages: 5\n"
+                f"max_depth: 1\n"
+                f"respect_robots: false\n"
+                f"show_progress: false\n"
+                f"storage:\n"
+                f"  type: json\n"
+                f"  output: {out_path}\n"
+                f"reports:\n"
+                f"  html_report: {rep_path}\n"
+                f"  stats_json: null\n",
+                encoding="utf-8",
+            )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                stats = await run_cli([])
+                self.assertEqual(stats["successful"], 2)
+                self.assertTrue(out_path.exists())
+                self.assertTrue(rep_path.exists())
+            finally:
+                os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 from crawler.advanced_crawler import AdvancedCrawler
 from crawler.async_crawler import AsyncCrawler
-from crawler.config import CrawlerConfig, FilterConfig, LoggingConfig, RetryConfig, StorageConfig
+from crawler.config import CrawlerConfig, FilterConfig, LoggingConfig, ReportConfig, RetryConfig, StorageConfig
 from crawler.crawler_queue import CrawlerQueue
 from crawler.errors import (
     CircuitBreakerOpenError,
@@ -40,6 +40,7 @@ __all__ = [
     "PermanentError",
     "ProgressMonitor",
     "RateLimiter",
+    "ReportConfig",
     "RetryConfig",
     "RetryStrategy",
     "RobotsParser",
